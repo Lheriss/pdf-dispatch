@@ -30,7 +30,11 @@ jobs:
         #   v1.1.1               on a tagged release commit
         #   v1.1.1-3-g58121e5    3 commits after the v1.1.1 tag (dev build)
         #   58121e5              short SHA if no tag exists yet
-        run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+        # apt_refresh (UTC date) is passed to the Dockerfile as APT_REFRESH so
+        # the cached apt-get upgrade layer is rebuilt at least once a day.
+        run: |
+          echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+          echo "apt_refresh=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -165,6 +169,7 @@ jobs:
             ${{ steps.image.outputs.name }}:smoke-test
           build-args: |
             GIT_SHA=${{ steps.version.outputs.version }}
+            APT_REFRESH=${{ steps.version.outputs.apt_refresh }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -209,5 +214,6 @@ jobs:
           tags: ${{ steps.tags.outputs.list }}
           build-args: |
             GIT_SHA=${{ steps.version.outputs.version }}
+            APT_REFRESH=${{ steps.version.outputs.apt_refresh }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
