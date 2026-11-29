@@ -8,7 +8,12 @@ LABEL org.opencontainers.image.source="https://github.com/Lheriss/pdf-dispatch"
 # python:3.12-slim base image was built (e.g. zlib1g CVE-2026-76844 /
 # CVE-2026-85091, fixed in 1:1.3.dfsg+really1.3.1-1+deb13u1), so the Trivy
 # scan does not fail while waiting for a rebuilt base image.
-RUN apt-get update && apt-get upgrade -y --no-install-recommends \
+# APT_REFRESH is set to the current UTC date by CI (docker-build.yml): without
+# it the layer is reused from the build cache as long as the base image does
+# not change, and the upgrade never runs again (seen with krb5 1+deb13u2).
+ARG APT_REFRESH=manual
+RUN echo "apt refresh: ${APT_REFRESH}" \
+    && apt-get update && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
     libzbar0 \
     poppler-utils \
