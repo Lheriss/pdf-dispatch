@@ -412,7 +412,7 @@ class TestImap:
         monkeypatch.setattr(email_poller, "log_event",
                             lambda lvl, msg, *a, **k: events.append((lvl, str(msg))))
         monkeypatch.setattr(email_poller, "decrypt_password_checked", lambda enc: "pw")
-        monkeypatch.setattr(email_poller, "_proc_ids_load", lambda cid: ([], None))
+        monkeypatch.setattr(email_poller, "_proc_ids_load", lambda cid: {})
         email_poller._imap_process({
             "id": "t1", "name": "lab", "host": "imap.internal.example",
             "port": 993, "username": "u", "password_enc": "x",

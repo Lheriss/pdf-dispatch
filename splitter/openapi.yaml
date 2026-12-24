@@ -1180,7 +1180,8 @@ paths:
         flag if set. Messages already processed may be re-downloaded on the
         next poll cycle depending on the configured action.
 
-        Use after adjusting an over-broad filter or after a long inactivity period.
+        Use when retrieval is blocked because 1000 IDs are stored, for example
+        after adjusting an over-broad filter.
       operationId: resetEmailIds
       tags: [email]
       parameters:

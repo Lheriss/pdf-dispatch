@@ -431,7 +431,7 @@ Configure one or more IMAP accounts to poll for PDF attachments. Each configurat
 
 The **Test connection** button verifies the parameters without saving.
 
-Each configuration tracks processed Message-IDs to avoid duplicates (limit: 1000 IDs or 90 days). When the limit is reached, retrieval is blocked and a **Reset processed IDs** button appears.
+Each configuration tracks processed Message-IDs to avoid duplicates. An ID is forgotten once its message has not been seen in the folder for 30 days; a message that is still there is never forgotten. As a runaway guard, retrieval is blocked when 1000 IDs are stored, and a **Reset processed IDs** button appears.
 
 **Accounts requiring an app password (Gmail, Outlook, etc.)**
 
@@ -899,6 +899,7 @@ pdf-dispatch/
 │   ├── test_ssrf.py             ← outbound-connection guard: address policy, fail-closed DNS, rebinding, redirects, IMAP
 │   ├── test_hardening.py        ← EMAIL_SECRET fail-closed, hook environment and timeout, anonymous access refused on every route
 │   ├── test_health.py           ← /healthz: each check driven into its failing state (503)
+│   ├── test_email_ids.py        ← IMAP Message-ID tracking: expiry, runaway guard, lifted age blocks
 │   ├── test_atomic_output.py    ← outputs only appear complete (temporary file + rename)
 │   ├── test_python_core.py      ← unit tests for core Python functions (86 tests)
 │   ├── test_js_t_collision.py   ← detects t() key shadowing bugs in app.js
@@ -966,7 +967,7 @@ re-exports symbols for the test suite. The application logic lives in the
 | `health.py` | `/healthz` checks: watcher alive, input folder, `DATA_DIR` writable, free disk space, IMAP poller and retention threads when enabled |
 | `processing.py` | Full PDF pipeline: filename construction, folder routing, file stabilisation, two-pass barcode scan, blank-page detection, split/atomic write, metadata, separator generation, `process_file` |
 | `retention.py` | Background retention thread: deletes files older than `RETENTION_DAYS_*` from `output/processed/` and `output/error/`, prunes emptied per-trigger subfolders; on-demand cycle for `/api/retention/run` |
-| `email_poller.py` | Background IMAP thread: polling, filters, attachment download, Message-ID deduplication, retention limits |
+| `email_poller.py` | Background IMAP thread: polling, filters, attachment download, Message-ID deduplication (30-day expiry), 1000-ID runaway guard |
 | `watcher.py` | `watchdog.Observer` on `/data/input/`, processing thread pool, startup scan and banner |
 | `credentials.py` | Administrator account (stored scrypt hash or `APP_USERNAME`/`APP_PASSWORD`), credential verification, one-time first-run setup code |
 | `routes/auth.py` | `before_app_request` hook (X-API-Key, then session cookie, then Basic header; CSRF check for session writes), `/setup`, `/login`, `/logout`, `/api/settings/password` |

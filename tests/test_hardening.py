@@ -123,7 +123,7 @@ class TestEmailSecret:
         events = []
         monkeypatch.setattr(email_poller, "log_event",
                             lambda lvl, msg, *a, **k: events.append((lvl, str(msg))))
-        monkeypatch.setattr(email_poller, "_proc_ids_load", lambda cid: ([], None))
+        monkeypatch.setattr(email_poller, "_proc_ids_load", lambda cid: {})
         email_poller._imap_process({"id": "x1", "name": "lab", "host": "imap.example.com",
                                     "port": 993, "username": "u", "password_enc": token})
         assert any(lvl == "error" and "EMAIL_SECRET" in msg for lvl, msg in events)

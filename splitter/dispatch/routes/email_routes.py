@@ -299,13 +299,12 @@ def api_email_reset_ids(config_id):
         return jsonify({"ok": False, "error": t("email.error_not_found")}), 404
     old_count = len(ec.get("processed_ids", []))
     # Also count from dedicated file (may differ from in-memory cache)
-    _file_ids, _ = _proc_ids_load(config_id)
-    old_count = max(old_count, len(_file_ids))
+    old_count = max(old_count, len(_proc_ids_load(config_id)))
     ec["processed_ids"]        = []
     ec["processed_ids_oldest"] = None
     ec["polling_blocked"]      = False
     update_config({"email_configs": configs})
-    _proc_ids_save(config_id, [], None)   # also reset dedicated file
+    _proc_ids_save(config_id, {})   # also reset dedicated file
     log_event("info", t("log.email_ids_reset", name=ec.get("name", "?"), count=old_count))
     return jsonify({"ok": True})
 

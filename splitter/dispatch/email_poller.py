@@ -6,11 +6,12 @@ triggers processing, manages processed message IDs (deduplication), and
 enforces safety limits.
 
 Contains:
-  - EMAIL_MAX_IDS, EMAIL_MAX_DAYS — retention limits
+  - EMAIL_MAX_IDS, EMAIL_ID_TTL_DAYS — ID limit and retention
   - _email_username_key, _email_config_signature — normalisation helpers
   - _email_find_duplicate, _email_find_name_conflict — config validation
-  - _proc_ids_path/load/save/delete — dedicated deduplication files
-  - _update_email_config, _email_check_limit — config update and safety
+  - _proc_ids_path/load/save/prune/oldest/delete — dedicated deduplication files
+  - _update_email_config, _email_check_limit,
+    _email_unblock_if_below_limit — config update and safety
   - _imap_poll, _imap_process — background loop and per-account processing
   - start_email_poller, stop_email_poller — thread lifecycle
 
@@ -31,7 +32,7 @@ import re
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dispatch.config import (
@@ -48,7 +49,8 @@ from dispatch.state import (
 from dispatch.processing import process_file
 
 EMAIL_MAX_IDS  = 1000
-EMAIL_MAX_DAYS = 90
+# Days after which the ID of a message no longer seen in the folder is forgotten.
+EMAIL_ID_TTL_DAYS = 30
 _email_thread       = None
 _email_stop         = threading.Event()
 # Time of the last loop iteration, read by /healthz to detect a stuck poller.
@@ -112,7 +114,8 @@ def _email_find_name_conflict(configs: list, name: str, exclude_id: str = None):
 #   - On config CREATION, any pre-existing file for that config_id is
 #     deleted (defence in depth against file injection).
 #   - À la SUPPRESSION d'une config, le fichier est supprimé.
-#   - Validation à la lecture : doit être un JSON {"ids":[str,...], "oldest": str|null}
+#   - Validated on read: must be JSON {"ids":[str,...], "oldest": str|null,
+#     "seen": {id: last-seen ISO date}}
 #     avec au plus EMAIL_MAX_IDS + 100 entrées.  Fichier corrompu → reset.
 # ---------------------------------------------------------------------------
 
@@ -121,40 +124,79 @@ def _proc_ids_path(config_id: str) -> Path:
     return DATA_DIR / f".email_proc_{config_id}.json"
 
 
-def _proc_ids_load(config_id: str) -> tuple[list, str | None]:
+def _now_iso() -> str:
+    """Current UTC time, ISO 8601."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_ts(value) -> datetime | None:
+    """Parse an ISO 8601 timestamp (naive = UTC). None if missing or invalid."""
+    try:
+        ts = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _proc_ids_load(config_id: str) -> dict[str, str]:
     """Load processed IDs from the dedicated file for *config_id*.
 
-    Returns ([], None) if the file doesn't exist yet (new email config).
-    Returns (ids_list, oldest_iso_str | None) otherwise.
+    Returns {message_id: last_seen_iso}, in processing order; {} if the file
+    doesn't exist yet (new email config). IDs without a valid last-seen date
+    (files written before last-seen tracking) are dated now, so they are kept
+    for a full EMAIL_ID_TTL_DAYS rather than forgotten too early.
     """
     p = _proc_ids_path(config_id)
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("expected dict")
-        ids    = data.get("ids", [])
-        oldest = data.get("oldest")
+        ids  = data.get("ids", [])
+        seen = data.get("seen", {})
         # Validate: list of strings, bounded size
         if not isinstance(ids, list):
             raise ValueError("ids must be a list")
-        ids = [str(x)[:1000] for x in ids
-               if isinstance(x, str)][:EMAIL_MAX_IDS + 100]
-        return ids, oldest
+        if not isinstance(seen, dict):
+            seen = {}
+        now = _now_iso()
+        return {x[:1000]: (seen.get(x) if _parse_ts(seen.get(x)) else now)
+                for x in [i for i in ids if isinstance(i, str)][:EMAIL_MAX_IDS + 100]}
     except FileNotFoundError:
-        return [], None
+        return {}
     except Exception as e:
         log.warning(f"processed_ids file for {config_id} is corrupt ({e}), resetting")
         try: p.unlink(missing_ok=True)
         except Exception: pass
-        return [], None
+        return {}
 
 
-def _proc_ids_save(config_id: str, ids: list, oldest: str | None) -> None:
-    """Atomically save processed IDs to the dedicated file."""
+def _proc_ids_oldest(processed: dict[str, str]) -> str | None:
+    """Oldest last-seen date among the processed IDs (None if there are none)."""
+    return min(processed.values(), key=_parse_ts, default=None)
+
+
+def _proc_ids_prune(processed: dict[str, str]) -> dict[str, str]:
+    """Drop the IDs whose message was last seen EMAIL_ID_TTL_DAYS ago or more.
+
+    Must only be called after a complete polling cycle, once the messages
+    still in the folder have had their last-seen date refreshed: a message
+    that keeps coming back is then never forgotten, hence never imported
+    twice."""
+    limit = datetime.now(timezone.utc) - timedelta(days=EMAIL_ID_TTL_DAYS)
+    return {i: ts for i, ts in processed.items() if _parse_ts(ts) > limit}
+
+
+def _proc_ids_save(config_id: str, processed: dict[str, str]) -> None:
+    """Atomically save processed IDs to the dedicated file.
+
+    "ids" and "oldest" keep the format of earlier versions, so that going back
+    to one does not lose the list; "seen" holds the last-seen dates."""
     p   = _proc_ids_path(config_id)
     tmp = p.with_suffix(".tmp")
     try:
-        tmp.write_text(json.dumps({"ids": ids, "oldest": oldest},
+        tmp.write_text(json.dumps({"ids": list(processed),
+                                   "oldest": _proc_ids_oldest(processed),
+                                   "seen": processed},
                                   ensure_ascii=False),
                        encoding="utf-8")
         tmp.replace(p)
@@ -190,51 +232,49 @@ def _update_email_config(config_id: str, updates: dict):
 
 
 def _email_check_limit(email_cfg: dict) -> bool:
-    """Check safety limits for the IMAP retrieval of a given email configuration.
+    """Runaway guard for the IMAP retrieval of a given email configuration.
 
-    Two independent guards, either of which is sufficient to block retrieval:
-      - EMAIL_MAX_IDS: number of Message-IDs retained in `processed_ids`
-        (prevents unbounded growth if the server never deletes/marks messages);
-      - EMAIL_MAX_DAYS: age of the oldest retained message
-        (`processed_ids_oldest`), useful when the configured action is
-        "ignore" and the same old messages keep appearing.
+    Retrieval is blocked when EMAIL_MAX_IDS Message-IDs are retained in
+    `processed_ids`. IDs of messages no longer seen are forgotten after
+    EMAIL_ID_TTL_DAYS (_proc_ids_prune), so reaching the limit means an
+    abnormal volume: messages piling up in the folder without ever being
+    deleted or marked, or a filter that is too broad. Dropping IDs silently
+    at that point could import the same messages again, so the decision is
+    left to the user.
 
-    If a limit is reached and the configuration is not already marked
+    If the limit is reached and the configuration is not already marked
     `polling_blocked`, logs the event (log.email_blocked) and persists
     `polling_blocked: True` via _update_email_config — retrieval for this
     configuration is then skipped (_imap_poll) until the user clicks
     "Reset IDs" in the interface.
 
     Returns True if retrieval should be blocked for this configuration."""
-    from datetime import datetime, timezone
-    ids     = email_cfg.get("processed_ids", [])
-    oldest  = email_cfg.get("processed_ids_oldest")
-    blocked = False
-    reason  = None
-    if len(ids) >= EMAIL_MAX_IDS:
-        blocked = True
-        reason  = t("log.email_limit_ids", count=len(ids), limit=EMAIL_MAX_IDS)
-    if oldest and not blocked:
-        try:
-            oldest_dt = datetime.fromisoformat(oldest)
-            if oldest_dt.tzinfo is None:
-                oldest_dt = oldest_dt.replace(tzinfo=timezone.utc)
-            age_days = (datetime.now(timezone.utc) - oldest_dt).days
-            if age_days >= EMAIL_MAX_DAYS:
-                blocked = True
-                reason  = t("log.email_limit_age", days=age_days, limit=EMAIL_MAX_DAYS)
-        except Exception:
-            pass
-    if blocked and not email_cfg.get("polling_blocked"):
-        name = email_cfg.get("name", "?")
-        last = email_cfg.get("processed_ids_oldest", "unknown")
-        msg  = ("Email polling [" + name + "] blocked — " + str(reason) +
-                ". Oldest processed message: " + str(last) +
-                ". Use the Reset IDs button in the email configuration.")
-        log.error(msg)
-        log_event("error", t("log.email_blocked", name=name, reason=reason, last=last))
+    count = len(email_cfg.get("processed_ids", []))
+    if count < EMAIL_MAX_IDS:
+        return False
+    if not email_cfg.get("polling_blocked"):
+        name   = email_cfg.get("name", "?")
+        reason = t("log.email_limit_ids", count=count, limit=EMAIL_MAX_IDS)
+        log.error(f"Email polling [{name}] blocked — {count} Message-IDs stored "
+                  f"(limit: {EMAIL_MAX_IDS}). Use the Reset IDs button in the "
+                  "email configuration.")
+        log_event("error", t("log.email_blocked", name=name, reason=reason))
         _update_email_config(email_cfg.get("id"), {"polling_blocked": True})
-    return blocked
+    return True
+
+
+def _email_unblock_if_below_limit(email_cfg: dict) -> bool:
+    """Lift `polling_blocked` when the ID limit is not actually reached.
+
+    Versions up to 1.8.10 also blocked an account 90 days after its first
+    processed message, whatever its activity: those blocks are lifted here,
+    without losing the processed IDs. Returns True if the block was lifted."""
+    if len(_proc_ids_load(email_cfg.get("id", ""))) >= EMAIL_MAX_IDS:
+        return False
+    _update_email_config(email_cfg.get("id"), {"polling_blocked": False})
+    email_cfg["polling_blocked"] = False
+    log_event("info", t("log.email_unblocked", name=email_cfg.get("name", "?")))
+    return True
 
 
 _email_last_poll = {}  # {config_id: unix timestamp of last poll}
@@ -250,7 +290,8 @@ def _imap_poll():
 
     A configuration marked polling_blocked (see _email_check_limit) is
     skipped with an error log until the user resets its processed IDs via
-    the web interface. Any exception raised by _imap_process is caught and
+    the web interface, unless the ID limit is not actually reached
+    (_email_unblock_if_below_limit). Any exception raised by _imap_process is caught and
     logged without interrupting the loop or affecting other configurations.
 
     Stops when _email_stop is set (stop_email_poller, called by
@@ -270,7 +311,7 @@ def _imap_poll():
             if now - last < interval:
                 continue
             _email_last_poll[cid] = now
-            if ec.get("polling_blocked"):
+            if ec.get("polling_blocked") and not _email_unblock_if_below_limit(ec):
                 log_event("error", t("log.email_polling_disabled", name=ec.get("name", "?")))
                 continue
             try:
@@ -300,10 +341,13 @@ def _imap_process(email_cfg: dict):
          that contain no barcode).
       4. applies the configured action: "read" (sets \\Seen), "delete"
          (sets \\Deleted then expunges), "ignore" (no IMAP action).
-      5. appends the Message-ID to processed_ids and initialises
-         processed_ids_oldest on the first processed message.
+      5. records the Message-ID with the current date as last-seen date.
 
-    On exit (including errors, via finally → M.logout()), persists
+    An already processed message still returned by the search has its
+    last-seen date refreshed. At the end of the cycle, IDs not seen for
+    EMAIL_ID_TTL_DAYS are forgotten (_proc_ids_prune).
+
+    After a complete cycle, persists
     processed_ids / processed_ids_oldest via _update_email_config, then
     calls _email_check_limit to detect safety-limit breaches.
 
@@ -311,7 +355,6 @@ def _imap_process(email_cfg: dict):
     Per-message exceptions are not caught here — an exception aborts the
     cycle for that configuration and is caught by the caller _imap_poll."""
     import ssl as _ssl
-    from datetime import datetime, timezone
     from email.header import decode_header as _dec_hdr
 
     cid         = email_cfg.get("id", "")
@@ -333,8 +376,7 @@ def _imap_process(email_cfg: dict):
     f_from      = email_cfg.get("filter_from", "").lower().strip()
     f_subj      = email_cfg.get("filter_subject", "").lower().strip()
     def_trigger = email_cfg.get("default_trigger")
-    processed, oldest = _proc_ids_load(cid)
-    processed_set = set(processed)   # O(1) lookup
+    processed   = _proc_ids_load(cid)   # {message_id: last_seen_iso}
 
     if not host or not username or not password:
         log_event("warning", t("log.email_config_incomplete", name=name))
@@ -386,7 +428,8 @@ def _imap_process(email_cfg: dict):
             if not msg_id:
                 msg_id = hashlib.md5(raw[:200]).hexdigest()
 
-            if msg_id in processed_set:
+            if msg_id in processed:
+                processed[msg_id] = _now_iso()   # still there: do not forget it
                 skipped += 1
                 continue
 
@@ -405,17 +448,11 @@ def _imap_process(email_cfg: dict):
                 # The email intentionally filtered; processed_ids prevents it
                 # from being re-fetched (critical when action="ignore" or IMAP
                 # "UNSEEN" search is used, since the server flag is never set).
-                processed.append(msg_id)
-                processed_set.add(msg_id)
-                if oldest is None:
-                    oldest = datetime.now(timezone.utc).isoformat()
+                processed[msg_id] = _now_iso()
                 skipped += 1
                 continue
             if f_subj and f_subj not in subject:
-                processed.append(msg_id)
-                processed_set.add(msg_id)
-                if oldest is None:
-                    oldest = datetime.now(timezone.utc).isoformat()
+                processed[msg_id] = _now_iso()
                 skipped += 1
                 continue
 
@@ -474,10 +511,7 @@ def _imap_process(email_cfg: dict):
                 M.store(uid, "+FLAGS", "\\Deleted")
                 M.expunge()
 
-            processed.append(msg_id)
-            processed_set.add(msg_id)
-            if oldest is None:
-                oldest = datetime.now(timezone.utc).isoformat()
+            processed[msg_id] = _now_iso()
 
         _poll_verbose = (found == 0 and saved == 0)
         log_event("info", t("log.email_polling_done", name=name, found=found, saved=saved, skipped=skipped), verbose=_poll_verbose)
@@ -487,16 +521,15 @@ def _imap_process(email_cfg: dict):
         except: pass
 
     # Save processed IDs to dedicated file (not into the main config JSON)
-    _proc_ids_save(cid, processed, oldest)
+    processed = _proc_ids_prune(processed)
+    _proc_ids_save(cid, processed)
     # Update in-memory config cache so api_state / _email_check_limit see fresh data
-    _update_email_config(cid, {
-        "processed_ids":        processed,
-        "processed_ids_oldest": oldest,
-    })
-    merged_ec = dict(email_cfg)
-    merged_ec["processed_ids"]        = processed
-    merged_ec["processed_ids_oldest"] = oldest
-    _email_check_limit(merged_ec)
+    updates = {
+        "processed_ids":        list(processed),
+        "processed_ids_oldest": _proc_ids_oldest(processed),
+    }
+    _update_email_config(cid, updates)
+    _email_check_limit({**email_cfg, **updates})
 
 
 def start_email_poller():

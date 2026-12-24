@@ -1864,7 +1864,7 @@
     "/api/email/reset_ids/{config_id}": {
       "post": {
         "summary": "Reset processed message IDs",
-        "description": "Clears the processed Message-ID list and lifts the `polling_blocked`\nflag if set. Messages already processed may be re-downloaded on the\nnext poll cycle depending on the configured action.\n\nUse after adjusting an over-broad filter or after a long inactivity period.\n",
+        "description": "Clears the processed Message-ID list and lifts the `polling_blocked`\nflag if set. Messages already processed may be re-downloaded on the\nnext poll cycle depending on the configured action.\n\nUse when retrieval is blocked because 1000 IDs are stored, for example\nafter adjusting an over-broad filter.\n",
         "operationId": "resetEmailIds",
         "tags": [
           "email"

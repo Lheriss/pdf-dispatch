@@ -1584,9 +1584,7 @@ function updateEmailAlert(configsStatus) {
   }
   el.className = 'email-alert visible';
   const reasons = blocked.map(c => {
-    const r = c.processed_ids_count >= 1000
-      ? t('email.alert_reason_ids_limit', {count: c.processed_ids_count})
-      : t('email.alert_reason_old_messages');
+    const r = t('email.alert_reason_ids_limit', {count: c.processed_ids_count});
     return t('email.alert_reason_format', {name: c.name, reason: r, since: c.processed_ids_oldest || '–'});
   });
   document.getElementById('email-alert-reason').textContent = reasons.join(' · ');
